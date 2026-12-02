@@ -23,6 +23,14 @@ from ultralytics import YOLO
 
 from .configuracao import DIRETORIO_SAIDA
 
+try:
+    import face_recognition
+    _RECONHECIMENTO_DISPONIVEL = True
+except ImportError:
+    _RECONHECIMENTO_DISPONIVEL = False
+    print("[Reenquadramento] Biblioteca 'face_recognition' não encontrada — seguindo sem "
+          "reconhecimento de identidade entre cenas (pip install face_recognition).",
+          flush=True)
 # --------------------------------------------------------------------------
 # Detecção de rostos
 # --------------------------------------------------------------------------
@@ -41,6 +49,21 @@ ALTURA_SAIDA_PADRAO = 1920
 # Rastreamento: associação de detecções aos rostos já rastreados
 # --------------------------------------------------------------------------
 DISTANCIA_MAXIMA_CORRESPONDENCIA = 260.0  # px (na resolução de origem)
+
+# --------------------------------------------------------------------------
+# Reconhecimento de identidade — re-identifica o mesmo rosto através de
+# cortes de cena, algo que a correspondência por posição sozinha não
+# consegue (a posição na tela perde o sentido depois de um corte).
+# --------------------------------------------------------------------------
+# Distância entre embeddings faciais abaixo da qual consideramos a mesma
+# pessoa (0.6 é o padrão da própria biblioteca face_recognition para "mesma
+# pessoa"; ajuste observando o reprodutor de testes).
+LIMIAR_RECONHECIMENTO = 0.6
+
+# Quantos embeddings recentes guardar por identidade — compara contra todos
+# e usa o mais parecido, mais robusto a variação de ângulo/expressão do que
+# guardar um único embedding fixo.
+MAX_EMBEDDINGS_POR_IDENTIDADE = 5
 
 # --------------------------------------------------------------------------
 # Debounce de entrada/saída de rostos (evita flicker por falsos positivos
@@ -135,6 +158,65 @@ def _detectar_rostos(modelo, quadro, kwargs_inferencia) -> List[Tuple[float, flo
     return caixas
 
 
+def _calcular_embedding(quadro_bgr: np.ndarray, caixa: Tuple[float, float, float, float]) -> Optional[list]:
+    """Calcula o embedding facial (vetor de identidade, invariante a
+    ângulo/iluminação) de uma caixa detectada. None se a biblioteca não
+    estiver disponível ou a extração falhar."""
+    if not _RECONHECIMENTO_DISPONIVEL:
+        return None
+    altura, largura = quadro_bgr.shape[:2]
+    x1, y1, x2, y2 = caixa
+    x1, y1 = max(0, int(x1)), max(0, int(y1))
+    x2, y2 = min(largura, int(x2)), min(altura, int(y2))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    try:
+        rgb = cv2.cvtColor(quadro_bgr, cv2.COLOR_BGR2RGB)
+        localizacao = (y1, x2, y2, x1)  # face_recognition usa (top, right, bottom, left)
+        embeddings = face_recognition.face_encodings(rgb, known_face_locations=[localizacao])
+        return embeddings[0] if embeddings else None
+    except Exception:
+        return None
+
+
+class BancoDeIdentidades:
+    """Banco de identidades reconhecidas (embedding -> id persistente +
+    contagem de frames). Pode ser compartilhado entre vários clipes do
+    mesmo vídeo de origem (passe a mesma instância) ou criado novo por
+    clipe (padrão atual)."""
+
+    def __init__(self):
+        self._proximo_id = 1
+        self._embeddings: Dict[int, list] = {}
+        self._contagem_frames: Dict[int, int] = {}
+
+    def identificar(self, embedding) -> int:
+        melhor_id, menor_distancia = None, None
+        for id_conhecido, lista_embeddings in self._embeddings.items():
+            distancias = face_recognition.face_distance(lista_embeddings, embedding)
+            distancia_minima = float(min(distancias))
+            if menor_distancia is None or distancia_minima < menor_distancia:
+                menor_distancia, melhor_id = distancia_minima, id_conhecido
+
+        if melhor_id is not None and menor_distancia <= LIMIAR_RECONHECIMENTO:
+            self._embeddings[melhor_id].append(embedding)
+            if len(self._embeddings[melhor_id]) > MAX_EMBEDDINGS_POR_IDENTIDADE:
+                self._embeddings[melhor_id].pop(0)
+            return melhor_id
+
+        novo_id = self._proximo_id
+        self._proximo_id += 1
+        self._embeddings[novo_id] = [embedding]
+        self._contagem_frames[novo_id] = 0
+        return novo_id
+
+    def registrar_frame(self, id_identidade: int):
+        self._contagem_frames[id_identidade] = self._contagem_frames.get(id_identidade, 0) + 1
+
+    def contagem(self, id_identidade: int) -> int:
+        return self._contagem_frames.get(id_identidade, 0)
+
+
 # ============================================================================
 # Estado de rastreamento de um rosto entre quadros
 # ============================================================================
@@ -150,6 +232,7 @@ class _SlotRosto:
     tamanho_alvo: float = 0.0
     frames_sem_deteccao: int = 0
     frames_detectado: int = 0   # contagem consecutiva enquanto candidato (debounce de confirmação)
+    identidade: Optional[int] = None  # id do BancoDeIdentidades, se reconhecimento disponível
 
 
 def _associar_deteccoes(
@@ -287,15 +370,17 @@ class _RastreadorGradeDinamica:
     entrada/saída, suaviza posição e zoom dentro da mesma cena, corta seco em
     mudanças de cena ou de layout, e monta a composição final de cada quadro."""
 
-    def __init__(self, fps: float, largura_saida: int, altura_saida: int):
+    def __init__(self, fps: float, largura_saida: int, altura_saida: int, banco_identidades: Optional[BancoDeIdentidades] = None):
         self.fps = max(1.0, fps)
         self.largura_saida = largura_saida
         self.altura_saida = altura_saida
+        self.banco_identidades = banco_identidades if banco_identidades is not None else BancoDeIdentidades()
 
         self._proximo_id = 1
         self._slots: Dict[int, _SlotRosto] = {}
         self._ordem_confirmados: List[int] = []       # ordem estável (evita reembaralhar células)
         self._selecionados_acima_de_4: List[int] = []  # subconjunto fixo quando há > 4 confirmados
+        self._aguardando_pos_corte = True  # True também na 1ª cena do vídeo: confirma na hora, sem debounce
 
         self._quadro_anterior_cena: Optional[np.ndarray] = None
         self._contador_quadros = 0
@@ -306,24 +391,38 @@ class _RastreadorGradeDinamica:
         self._frames_remocao = max(1, round(SEGUNDOS_REMOCAO * self.fps))
         self._frames_descarte_candidato = max(1, round(SEGUNDOS_DESCARTE_CANDIDATO * self.fps))
 
+
     def processar_quadro(self, quadro: np.ndarray) -> np.ndarray:
         self._contador_quadros += 1
+        primeiro_quadro = self._contador_quadros == 1
 
         corte_de_cena = self._checar_corte_de_cena(quadro)
         if corte_de_cena:
             self._slots.clear()
             self._ordem_confirmados.clear()
             self._selecionados_acima_de_4.clear()
+            self._aguardando_pos_corte = True
 
-        deve_detectar = self.model is not None and (self._contador_quadros % max(1, DETECTION_INTERVAL) == 0)
+        # Força uma detecção imediata no exato frame do corte de cena OU no
+        # 1º frame do vídeo (a cena de abertura não é tecnicamente um
+        # "corte", mas precisa seguir rostos desde já do mesmo jeito), mesmo
+        # fora do ciclo normal do DETECTION_INTERVAL — sem isso, esse frame
+        # cai no recorte central (nada foi detectado ainda) e só no próximo
+        # ciclo a câmera "salta" pro rosto, o que parece um solavanco em vez
+        # do corte seco pretendido.
+        deve_detectar = self.model is not None and (
+            corte_de_cena or primeiro_quadro
+            or self._contador_quadros % max(1, DETECTION_INTERVAL) == 0
+        )
         if deve_detectar:
             deteccoes = _detectar_rostos(self.model, quadro, self.infer_kwargs)
-            self._atualizar_rastreamento(deteccoes)
+            self._atualizar_rastreamento(quadro, deteccoes)
 
         mudou_layout = self._promover_e_remover()
         self._avancar_suavizacao(forcar_snap=corte_de_cena or mudou_layout)
 
         return self._montar_saida(quadro)
+
 
     # ------------------------------------------------------------------
     def _checar_corte_de_cena(self, quadro: np.ndarray) -> bool:
@@ -336,7 +435,8 @@ class _RastreadorGradeDinamica:
         self._quadro_anterior_cena = pequeno_cinza
         return houve_corte
 
-    def _atualizar_rastreamento(self, deteccoes):
+
+    def _atualizar_rastreamento(self, quadro: np.ndarray, deteccoes):
         correspondencias, novas, sem_correspondencia = _associar_deteccoes(
             self._slots, deteccoes, DISTANCIA_MAXIMA_CORRESPONDENCIA
         )
@@ -366,8 +466,26 @@ class _RastreadorGradeDinamica:
             novo.centro_x = novo.alvo_x = cx
             novo.centro_y = novo.alvo_y = cy
             novo.tamanho = novo.tamanho_alvo = tam
-            novo.frames_detectado = 1
+
+            embedding = _calcular_embedding(quadro, (x1, y1, x2, y2))
+            if embedding is not None:
+                novo.identidade = self.banco_identidades.identificar(embedding)
+
+            if self._aguardando_pos_corte:
+                # Primeira detecção após um corte de cena: já nasce no
+                # limiar de confirmação, então _promover_e_remover() (que
+                # roda logo em seguida) confirma na hora — corte seco para
+                # o novo layout, sem passar pelo debounce normal (esse é só
+                # para rosto novo surgindo numa cena já estável).
+                novo.frames_detectado = self._frames_confirmacao
+            else:
+                novo.frames_detectado = 1
             self._slots[novo.id] = novo
+
+        # Só a primeira leva de detecções após o corte pula o debounce;
+        # a partir daqui, rosto novo na mesma cena volta ao fluxo normal.
+        self._aguardando_pos_corte = False
+
 
     def _promover_e_remover(self) -> bool:
         ids_confirmados_antes = set(self._ordem_confirmados)
@@ -393,6 +511,7 @@ class _RastreadorGradeDinamica:
 
         return set(self._ordem_confirmados) != ids_confirmados_antes
 
+
     def _avancar_suavizacao(self, forcar_snap: bool):
         for slot in self._slots.values():
             if forcar_snap:
@@ -402,8 +521,9 @@ class _RastreadorGradeDinamica:
             slot.centro_y = _suavizar(slot.centro_y, slot.alvo_y, FATOR_SUAVIZACAO, VELOCIDADE_MAXIMA_POSICAO)
             slot.tamanho = _suavizar(slot.tamanho, slot.tamanho_alvo, FATOR_SUAVIZACAO_ZOOM, VELOCIDADE_MAXIMA_ZOOM)
 
+
     def _determinar_ids_para_grade(self) -> List[int]:
-        confirmados = list(self._ordem_confirmados)
+        confirmados = list(self._ordem_confirmados)  # já em ordem de confirmação (mais antigo primeiro)
         if len(confirmados) <= 4:
             self._selecionados_acima_de_4.clear()
             return confirmados
@@ -417,6 +537,7 @@ class _RastreadorGradeDinamica:
                 break
             self._selecionados_acima_de_4.append(random.choice(candidatos))
         return self._selecionados_acima_de_4
+
 
     def _montar_saida(self, quadro_fonte: np.ndarray) -> np.ndarray:
         ids_ativos = self._determinar_ids_para_grade()
